@@ -101,6 +101,25 @@ function parsePageVideos(html) {
   }).filter(function (v) { return VIDEO_ID.test(v.id); });
 }
 
+// Actrices de un vídeo, según su página (la web las separa de los actores).
+function parseCast(html) {
+  var seen = {};
+  var out = [];
+  var item = /class="vit-pornstar starw"><a href="\/pornstar\/([^"\/]+)\/"[^>]*>([^<]+)</g;
+  var m;
+  while ((m = item.exec(html || ''))) {
+    if (!SLUG.test(m[1]) || seen.hasOwnProperty(m[1])) continue;
+    seen[m[1]] = true;
+    out.push({ slug: m[1], name: decodeText(m[2]), photo: '' });
+  }
+  return out;
+}
+
+// Foto grande de una ficha, pedida en pequeño: sirve para guardarla en favoritas.
+function parseProfilePhoto(html) {
+  return media(first(String(html || ''), /<img src="(https:[^"]+)_880x660\.jpg"/).replace(/(.+)/, '$1_190x152.jpg'));
+}
+
 // Lo guardado en la tele también se valida antes de pintarlo.
 function cleanFavorites(list) {
   return (Array.isArray(list) ? list : []).filter(function (a) {
@@ -231,7 +250,8 @@ if (typeof module !== 'undefined') {
     parseVideos: parseVideos, parseSources: parseSources, qualityName: qualityName,
     watchStep: watchStep, newWatch: newWatch, startIndex: startIndex,
     actressesUrl: actressesUrl, actressUrl: actressUrl, decodeText: decodeText, hasNextPage: hasNextPage,
-    parseActresses: parseActresses, parsePageVideos: parsePageVideos,
+    parseActresses: parseActresses, parsePageVideos: parsePageVideos, parseCast: parseCast,
+    parseProfilePhoto: parseProfilePhoto,
     cleanFavorites: cleanFavorites, toggleFavorite: toggleFavorite, pickNext: pickNext, formatTime: formatTime
   };
 }
@@ -277,7 +297,7 @@ function fetchHtmlList(url, parse, page, done) {
     var items = parse(html);
     // Una primera página sin nada es que la web ha cambiado su forma.
     if (!items.length && page === 1) return done('la web ha cambiado o no hay nada');
-    done(null, items, items.length > 0 && hasNextPage(html));
+    done(null, items, items.length > 0 && hasNextPage(html), html);
   });
 }
 
@@ -287,6 +307,13 @@ function fetchActresses(page, done) {
 
 function fetchActressVideos(slug, page, done) {
   fetchHtmlList(actressUrl(slug, page), parsePageVideos, page, done);
+}
+
+function fetchCast(id, done) {
+  get('/video-' + id + '/x/', function (error, html) {
+    if (error) return done(error);
+    done(null, parseCast(html));
+  });
 }
 
 // Las direcciones de vídeo caducan y van ligadas a la IP: se piden justo antes de reproducir.
@@ -398,6 +425,11 @@ var UI_CSS = [
   '.tv-card:focus>div{border-color:#ffb300;background:#33333d}',
   '#tv-player{position:fixed;top:0;left:0;width:100vw;height:100vh;background:#000;z-index:10}',
   '#tv-player video{width:100%;height:100%}',
+  '#tv-pick{position:fixed;top:0;left:0;width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6);z-index:20}',
+  '#tv-pick>div{min-width:30vw;max-width:80vw;max-height:90vh;overflow:hidden;padding:1.5vw;text-align:center;background:#18181d;border-radius:.8vw}',
+  '.tv-pick-title{font-size:1.6vw;margin-bottom:1vw}',
+  '#tv-pick .tv-chip{margin:0 0 .5vw;font-size:1.4vw}',
+  '#tv-pick .tv-chip.on{border-color:#ffb300}',
   '#tv-hud{position:absolute;left:4%;right:4%;bottom:6%;padding:1vw 1.5vw;font-size:1.5vw;text-align:center;background:rgba(0,0,0,.75);border-radius:.6vw}'
 ].join('\n');
 
@@ -548,7 +580,7 @@ function load(v, page) {
   v.loading = true;
   v.error = '';
   refreshBar();
-  var done = function (error, items, more) {
+  var done = function (error, items, more, html) {
     if (v.closed || request !== v.request) return; // llegó tarde: ya se pidió otra cosa
     v.loading = false;
     if (error) {
@@ -562,6 +594,8 @@ function load(v, page) {
     v.grid.appendChild(box);
     v.last = page;
     v.more = more;
+    // A una ficha abierta desde un vídeo le falta la foto: sale de su propia página.
+    if (v.kind === 'actress' && !v.actress.photo) v.actress.photo = parseProfilePhoto(html);
     refreshBar();
     // Con un vídeo abierto no se piden fotos: se reponen al cerrarlo.
     if (view() !== v || player) return;
@@ -607,7 +641,7 @@ function refreshBar() {
   else {
     var node = v.grid.children[v.index];
     text += ' · página ' + (node ? node.page : v.first) + '  ·  CH▲▼ cambia de página';
-    if (v.kind === 'actresses') text += '  ·  ⏯ favorita';
+    text += v.kind === 'actresses' ? '  ·  ⏯ favorita' : '  ·  mantén OK: ver actriz';
   }
   ui.title.textContent = text;
   if (v.kind === 'actress') {
@@ -639,6 +673,7 @@ function videoCard(video, page) {
   if (video.length) node.thumb.appendChild(el('span', '', 'tv-tag', video.length));
   if (video.quality) node.thumb.appendChild(el('span', '', 'tv-tag tv-quality', video.quality));
   node.firstChild.appendChild(el('div', '', 'tv-name', video.title));
+  node.video = video;
   node.onclick = function () {
     var v = view();
     // Sin fotos mientras se ve: la red y la memoria son para el vídeo.
@@ -773,9 +808,18 @@ function goBack() {
 
 function onKey(e) {
   var code = e.keyCode;
+  if (code === KEY.ENTER && (hold || e.repeat)) return e.preventDefault(); // OK sigue pulsado
+  cancelHold();
+  if (picker) {
+    e.preventDefault();
+    onPickerKey(code);
+    return;
+  }
   if (player) {
     e.preventDefault();
-    onPlayerKey(code);
+    // OK corto pausa al soltar; mantenido, busca a la actriz.
+    if (code === KEY.ENTER) startHold(player.item, function () { onPlayerKey(code); });
+    else onPlayerKey(code);
     return;
   }
   var active = document.activeElement;
@@ -801,6 +845,7 @@ function onKey(e) {
     // Si una carga falló, OK la vuelve a pedir.
     var onList = gridIndex(active) >= 0 || !active || active === document.body;
     if (v.error && onList) loadMore();
+    else if (active && active.video) startHold(active.video, active.onclick);
     else if (active && active.onclick) active.onclick();
   } else if (code === KEY.PLAYPAUSE || code === KEY.PLAY) {
     e.preventDefault();
@@ -821,10 +866,110 @@ function onKey(e) {
 function start() {
   buildUi();
   document.addEventListener('keydown', onKey, true);
+  document.addEventListener('keyup', function (e) {
+    if (e.keyCode === KEY.ENTER) endHold();
+  }, true);
   document.addEventListener('visibilitychange', function () {
+    if (document.hidden) cancelHold();
     if (document.hidden && player) player.video.pause();
   });
   openTab(ui.home, TABS[0]);
+}
+
+// Mantener OK sobre un vídeo (o mientras se ve) lleva a la ficha de su actriz.
+var HOLD_MS = 2000;
+var hold = null; // OK pulsado y todavía sin soltar
+var picker = null; // ventana encima de todo: buscando, aviso o elegir entre varias
+
+function startHold(video, shortPress) {
+  var current = hold = { shortPress: shortPress };
+  current.timer = setTimeout(function () {
+    current.timer = null; // hasta soltar, las repeticiones de OK no hacen nada
+    showCast(video);
+  }, HOLD_MS);
+}
+
+function cancelHold() {
+  if (hold) clearTimeout(hold.timer);
+  hold = null;
+}
+
+function endHold() {
+  var current = hold;
+  if (!current) return;
+  cancelHold();
+  if (current.timer) current.shortPress();
+}
+
+function showCast(video) {
+  var p = openPicker('Buscando la actriz…');
+  fetchCast(video.id, function (error, cast) {
+    if (picker !== p) return; // cerrada con Atrás
+    if (error) return message('No se ha podido mirar: ' + error);
+    if (!cast.length) return message('Este vídeo no dice qué actriz sale');
+    if (cast.length > 1) return choose(cast);
+    if (!player && isOpen(cast[0])) return message('Ya estás en la ficha de ' + cast[0].name);
+    goToActress(cast[0]);
+  });
+}
+
+function openPicker(text) {
+  closePicker();
+  var box = el('div', 'tv-pick');
+  var panel = el('div');
+  var title = el('div', '', 'tv-pick-title', text);
+  panel.appendChild(title);
+  box.appendChild(panel);
+  document.body.appendChild(box);
+  picker = { box: box, panel: panel, title: title, cast: [], nodes: [], index: 0 };
+  return picker;
+}
+
+function closePicker() {
+  if (!picker) return;
+  document.body.removeChild(picker.box);
+  picker = null;
+}
+
+function message(text) {
+  picker.title.textContent = text + '  ·  Atrás: cerrar';
+}
+
+function choose(cast) {
+  picker.title.textContent = '¿Qué actriz?';
+  picker.cast = cast;
+  picker.nodes = cast.map(function (actress) {
+    var node = el('div', '', 'tv-chip', actress.name);
+    node.onclick = function () { goToActress(actress); };
+    picker.panel.appendChild(node);
+    return node;
+  });
+  mark(0);
+}
+
+function mark(index) {
+  if (index < 0 || index >= picker.nodes.length) return;
+  picker.nodes[picker.index].classList.remove('on');
+  picker.nodes[index].classList.add('on');
+  picker.index = index;
+}
+
+function isOpen(actress) {
+  var v = view();
+  return v.kind === 'actress' && v.actress.slug === actress.slug;
+}
+
+function goToActress(actress) {
+  closePicker();
+  closePlayer();
+  if (!isOpen(actress)) push({ kind: 'actress', title: actress.name, actress: actress });
+}
+
+function onPickerKey(code) {
+  if (code === KEY.BACK || code === KEY.ESC || code === KEY.STOP) closePicker();
+  else if (code === KEY.UP || code === KEY.LEFT) mark(picker.index - 1);
+  else if (code === KEY.DOWN || code === KEY.RIGHT) mark(picker.index + 1);
+  else if (code === KEY.ENTER && picker.nodes.length) goToActress(picker.cast[picker.index]);
 }
 
 // Reproductor propio: un <video> a pantalla completa, empezando por la calidad más alta.
@@ -980,6 +1125,8 @@ function closePlayer() {
   if (!p) return;
   p.closed = true;
   player = null;
+  cancelHold();
+  closePicker();
   clearInterval(p.timer);
   clearTimeout(p.hudTimer);
   clearTimeout(p.seekTimer);
