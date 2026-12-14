@@ -1,6 +1,6 @@
 {
   "name": "tv-noche",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Eporner sin anuncios y con mando para Samsung TV (TizenBrew). +18.",
   "packageType": "mods",
   "appName": "TV Noche",
@@ -12,7 +12,9 @@
     "MediaPause",
     "MediaStop",
     "MediaFastForward",
-    "MediaRewind"
+    "MediaRewind",
+    "ChannelUp",
+    "ChannelDown"
   ],
   "files": [
     "dist"

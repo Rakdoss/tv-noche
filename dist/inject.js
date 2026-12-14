@@ -8,6 +8,11 @@ var module; // evita que core.js exporte en el navegador
 var ORIGIN_HOST = /^([a-z]{2}\.|www\.)?eporner\.com$/i;
 var MEDIA_URL = /^https:\/\/[a-z0-9.-]+\.eporner\.com\//i;
 var VIDEO_ID = /^[A-Za-z0-9]{5,20}$/;
+var SLUG = /^[A-Za-z0-9-]{2,80}$/;
+// Filtro de la portada: copas DD a I (el resto de filtros de la web van en su valor por defecto).
+var ACTRESS_QUERY = '?' + ['DD', 'DDD', 'E', 'EE', 'F', 'FF', 'G', 'GG', 'H', 'HH', 'I'].map(function (cup, i) {
+  return 'cup%5B' + i + '%5D=' + cup;
+}).join('&');
 
 // La web pide el hash de la página convertido a base 36 en cuatro trozos (igual que yt-dlp).
 function calcHash(hex) {
@@ -24,7 +29,7 @@ function extractHash(html) {
 function apiUrl(list) {
   return '/api/v2/video/search/?query=' + encodeURIComponent(list.query || 'all') +
     '&order=' + encodeURIComponent(list.order || 'latest') +
-    '&page=' + (list.page || 1) + '&per_page=40&thumbsize=big&lq=0&format=json';
+    '&page=' + (list.page || 1) + '&per_page=40&thumbsize=medium&lq=0&format=json';
 }
 
 // Lo que llega de la red se valida: solo identificadores y direcciones del propio sitio.
@@ -39,6 +44,76 @@ function parseVideos(json) {
       thumb: MEDIA_URL.test(thumb || '') ? thumb : ''
     };
   });
+}
+
+function actressesUrl(page) {
+  return '/pornstars/' + (page > 1 ? page + '/' : '') + ACTRESS_QUERY;
+}
+
+function actressUrl(slug, page) {
+  return '/pornstar/' + slug + '/' + (page > 1 ? page + '/' : '');
+}
+
+var ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+function decodeText(text) {
+  return String(text || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, function (all, name) {
+    if (name.charAt(0) !== '#') return ENTITIES[name.toLowerCase()] || all;
+    var code = /^#x/i.test(name) ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+    return code < 65536 ? String.fromCharCode(code) : all;
+  }).trim();
+}
+
+function first(text, pattern) {
+  var m = pattern.exec(text);
+  return m ? m[1] : '';
+}
+
+function media(url) {
+  return MEDIA_URL.test(url || '') ? url : '';
+}
+
+// Las páginas de actrices no tienen API: se leen del HTML, sin ejecutar nada de la web.
+function hasNextPage(html) {
+  return /class=['"]nmnext['"]/.test(html || '');
+}
+
+function parseActresses(html) {
+  return String(html || '').split('<div class="mbprofile">').slice(1).map(function (chunk) {
+    return {
+      slug: first(chunk, /href="\/pornstar\/([^"\/]+)\/"/),
+      name: decodeText(first(chunk, /title="([^"]*)"/)),
+      photo: media(first(chunk, /<img[^>]*?\ssrc="(https:[^"]+)"/)),
+      videos: first(chunk, /class="mbtim">(?:<span>[^<]*<\/span>)?\s*([\d.,]+)/)
+    };
+  }).filter(function (a) { return SLUG.test(a.slug) && a.name; });
+}
+
+function parsePageVideos(html) {
+  return String(html || '').split(/<div class="mb(?: [^"]*)?" data-id="/).slice(1).map(function (chunk) {
+    return {
+      id: first(chunk, /href="\/video-([^\/"]+)\//),
+      title: decodeText(first(chunk, /class="mbtit"><a[^>]*>([^<]*)</)),
+      length: first(chunk, /class="mbtim"[^>]*>([\d:]+)</),
+      quality: decodeText(first(chunk, /class="mvhdico"[^>]*><span>([^<]*)</)),
+      thumb: media(first(chunk, /<img[^>]*?\sdata-src="(https:[^"]+)"/) || first(chunk, /<img[^>]*?\ssrc="(https:[^"]+)"/))
+    };
+  }).filter(function (v) { return VIDEO_ID.test(v.id); });
+}
+
+// Lo guardado en la tele también se valida antes de pintarlo.
+function cleanFavorites(list) {
+  return (Array.isArray(list) ? list : []).filter(function (a) {
+    return a && SLUG.test(a.slug || '') && typeof a.name === 'string';
+  }).map(function (a) {
+    return { slug: a.slug, name: a.name, photo: media(a.photo) };
+  });
+}
+
+function toggleFavorite(list, actress) {
+  var rest = list.filter(function (a) { return a.slug !== actress.slug; });
+  if (rest.length !== list.length) return rest;
+  return [{ slug: actress.slug, name: actress.name, photo: actress.photo }].concat(rest);
 }
 
 // '2160p(4K)@60fps HD' -> {height: 2160, fps: 60}. De mayor a menor calidad.
@@ -61,21 +136,56 @@ function qualityName(source) {
   return source.fps > 30 ? name + ' ' + source.fps + ' fps' : name;
 }
 
-// Vigila la reproducción una vez por segundo. "stuck" sube parado y baja despacio, para que
-// también cuenten los cortes repetidos. Devuelve true cuando toca bajar de calidad.
-function watchStep(state, sample) {
-  var moved = sample.time !== state.time;
-  state.time = sample.time;
-  if (sample.paused || sample.seeking) return false;
-  if (moved) state.stuck = Math.max(0, state.stuck - 0.2);
-  else state.stuck += 1;
-  // Suena pero no hay imagen: la tele no sabe descodificar esa resolución.
-  state.blind = moved && !sample.width ? state.blind + 1 : 0;
-  return state.stuck >= 15 || state.blind >= 5;
+// Calidad con la que empezar: la mayor que no pasa del tope elegido.
+function startIndex(sources, cap) {
+  for (var i = 0; i < sources.length; i++) {
+    if (sources[i].height <= cap) return i;
+  }
+  return Math.max(0, sources.length - 1);
 }
 
-function newWatch() {
-  return { time: -1, stuck: 0, blind: 0 };
+// Si la tele pierde muchos fotogramas, esa calidad le viene grande aunque el reloj avance.
+function dropsTooMany(state, sample) {
+  if (sample.seeking || sample.paused || !(sample.frames >= state.frames) || state.frames < 0) {
+    state.frames = sample.frames >= 0 ? sample.frames : -1;
+    state.dropped = sample.dropped || 0;
+    return false;
+  }
+  var frames = sample.frames - state.frames;
+  if (frames < 240) return false;
+  var ratio = (sample.dropped - state.dropped) / frames;
+  state.frames = sample.frames;
+  state.dropped = sample.dropped;
+  return ratio > 0.15;
+}
+
+// Vigila la reproducción una vez por segundo. "stuck" sube parado y baja despacio, para que
+// también cuenten los cortes repetidos. Devuelve '' o lo que toca: primero 'reconnect' (una
+// conexión colgada se arregla pidiendo otra) y, si vuelve a pasar, 'lower'.
+function watchStep(state, sample) {
+  var moved = sample.time !== state.time;
+  var playedBefore = state.time >= 0;
+  state.time = sample.time;
+  if (dropsTooMany(state, sample)) return 'lower';
+  if (sample.paused) return '';
+  if (moved && !sample.seeking) {
+    if (playedBefore) state.started = true;
+    state.stuck = Math.max(0, state.stuck - 0.2);
+  } else state.stuck += 1;
+  // Suena pero no hay imagen: la tele no sabe descodificar esa resolución.
+  state.blind = moved && !sample.width && !sample.seeking ? state.blind + 1 : 0;
+  if (state.blind >= 5) return 'lower';
+  // Al empezar o tras un salto hay que traer el índice del vídeo: se le da más margen.
+  var limit = sample.seeking ? 20 : state.started ? 8 : 15;
+  if (state.stuck < limit) return '';
+  state.stuck = 0;
+  if (state.reconnected) return 'lower';
+  state.reconnected = true;
+  return 'reconnect';
+}
+
+function newWatch(reconnected) {
+  return { time: -1, stuck: 0, blind: 0, frames: -1, dropped: 0, started: false, reconnected: !!reconnected };
 }
 
 // rects: {left, top, width, height}. Devuelve el índice del mejor vecino en esa dirección, o -1.
@@ -119,7 +229,10 @@ if (typeof module !== 'undefined') {
   module.exports = {
     ORIGIN_HOST: ORIGIN_HOST, calcHash: calcHash, extractHash: extractHash, apiUrl: apiUrl,
     parseVideos: parseVideos, parseSources: parseSources, qualityName: qualityName,
-    watchStep: watchStep, newWatch: newWatch, pickNext: pickNext, formatTime: formatTime
+    watchStep: watchStep, newWatch: newWatch, startIndex: startIndex,
+    actressesUrl: actressesUrl, actressUrl: actressUrl, decodeText: decodeText, hasNextPage: hasNextPage,
+    parseActresses: parseActresses, parsePageVideos: parsePageVideos,
+    cleanFavorites: cleanFavorites, toggleFavorite: toggleFavorite, pickNext: pickNext, formatTime: formatTime
   };
 }
 
@@ -150,11 +263,30 @@ function getJson(url, done) {
   });
 }
 
-function fetchVideos(list, done) {
-  getJson(apiUrl(list), function (error, json) {
+// Cada lista entrega (error, elementos, hayMás).
+function fetchVideos(list, page, done) {
+  getJson(apiUrl({ query: list.query, order: list.order, page: page }), function (error, json) {
     if (error) return done(error);
-    done(null, parseVideos(json), json.total_pages || 1);
+    done(null, parseVideos(json), page < (json.total_pages || 1));
   });
+}
+
+function fetchHtmlList(url, parse, page, done) {
+  get(url, function (error, html) {
+    if (error) return done(error);
+    var items = parse(html);
+    // Una primera página sin nada es que la web ha cambiado su forma.
+    if (!items.length && page === 1) return done('la web ha cambiado o no hay nada');
+    done(null, items, items.length > 0 && hasNextPage(html));
+  });
+}
+
+function fetchActresses(page, done) {
+  fetchHtmlList(actressesUrl(page), parseActresses, page, done);
+}
+
+function fetchActressVideos(slug, page, done) {
+  fetchHtmlList(actressUrl(slug, page), parsePageVideos, page, done);
 }
 
 // Las direcciones de vídeo caducan y van ligadas a la IP: se piden justo antes de reproducir.
@@ -173,45 +305,93 @@ function fetchSources(id, done) {
   });
 }
 
-// Interfaz de tele: pestañas, categorías, buscador y rejilla, todo manejado con las flechas.
+// Lo que se recuerda en la tele: favoritas y tope de calidad. Si el almacenamiento falla, sigue sin él.
+var store = {
+  read: function (key) {
+    try {
+      return JSON.parse(window.localStorage.getItem('tvnoche.' + key));
+    } catch (e) {
+      return null;
+    }
+  },
+  write: function (key, value) {
+    try {
+      window.localStorage.setItem('tvnoche.' + key, JSON.stringify(value));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  },
+  favorites: function () {
+    return cleanFavorites(store.read('favs'));
+  },
+  isFavorite: function (slug) {
+    return store.favorites().some(function (a) { return a.slug === slug; });
+  },
+  toggle: function (actress) {
+    return store.write('favs', toggleFavorite(store.favorites(), actress));
+  },
+  // Altura máxima con la que empezar un vídeo.
+  cap: function () {
+    var cap = store.read('cap');
+    return typeof cap === 'number' && cap >= 720 ? cap : 2160;
+  },
+  setCap: function (cap) {
+    store.write('cap', cap);
+  }
+};
+
+// Interfaz de tele: actrices, favoritas y vídeos en rejillas que se manejan con el mando.
 var KEY = {
   LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, ENTER: 13, BACK: 10009, ESC: 27,
-  PLAYPAUSE: 10252, PLAY: 415, PAUSE: 19, STOP: 413, FF: 417, RW: 412,
+  PLAYPAUSE: 10252, PLAY: 415, PAUSE: 19, STOP: 413, FF: 417, RW: 412, CH_UP: 427, CH_DOWN: 428,
   IME_DONE: 65376, IME_CANCEL: 65385
 };
 var ARROWS = { 37: 'left', 38: 'up', 39: 'right', 40: 'down' };
 
 var TABS = [
-  { name: 'Top semana', order: 'top-weekly' },
-  { name: 'Novedades', order: 'latest' },
-  { name: 'Top mes', order: 'top-monthly' },
-  { name: 'Más vistos', order: 'most-popular' },
-  { name: 'Mejor valorados', order: 'top-rated' },
-  { name: 'Más largos', order: 'longest' }
+  { name: 'Actrices', kind: 'actresses' },
+  { name: '★ Favoritas', kind: 'favorites' },
+  { name: 'Top semana', kind: 'videos', order: 'top-weekly' },
+  { name: 'Novedades', kind: 'videos', order: 'latest' },
+  { name: 'Top mes', kind: 'videos', order: 'top-monthly' },
+  { name: 'Más vistos', kind: 'videos', order: 'most-popular' },
+  { name: 'Mejor valorados', kind: 'videos', order: 'top-rated' },
+  { name: 'Más largos', kind: 'videos', order: 'longest' }
 ];
 var CATEGORIES = [
   ['4K', '4k'], ['60 FPS', '60fps'], ['Española', 'spanish'], ['Latina', 'latina'], ['Amateur', 'amateur'],
   ['MILF', 'milf'], ['Morenas', 'brunette'], ['Rubias', 'blonde'], ['Asiáticas', 'asian'],
   ['Lesbianas', 'lesbian'], ['Tríos', 'threesome'], ['Anal', 'anal'], ['POV', 'pov'], ['Masajes', 'massage']
 ];
+var CAPS = [[2160, 'Máxima'], [1440, '1440p'], [1080, '1080p'], [720, '720p']];
+// Solo tienen imagen las tarjetas cercanas a la elegida: la tele tiene poca memoria.
+var IMAGE_ROWS = 3;
 
 var UI_CSS = [
   'html,body{margin:0;padding:0;background:#0f0f12;color:#eee;font-family:sans-serif}',
   '*{box-sizing:border-box;outline:none}',
   '::-webkit-scrollbar{display:none}',
   '#tv-head{padding:1.4vw 2vw 0}',
-  '.tv-row{display:flex;flex-wrap:wrap;align-items:center;margin-bottom:.6vw}',
-  '.tv-chip{margin:0 .5vw .5vw 0;padding:.45vw .9vw;font-size:1.2vw;border:.2vw solid transparent;border-radius:2vw;background:#24242b;cursor:pointer}',
+  '.tv-row{display:flex;flex-wrap:wrap;align-items:center;margin-bottom:.4vw}',
+  '.tv-chip{margin:0 .5vw .5vw 0;padding:.4vw .85vw;font-size:1.15vw;border:.2vw solid transparent;border-radius:2vw;background:#24242b;cursor:pointer}',
   '.tv-chip.on{background:#b0124a}',
-  '#tv-search{width:24vw;margin:0 .6vw .6vw 0;padding:.5vw 1.1vw;font-size:1.25vw;color:#fff;background:#1b1b21;border:.2vw solid #444;border-radius:2vw}',
-  '#tv-title{padding:0 2vw;font-size:1.5vw;margin:.4vw 0 1vw}',
-  '#tv-grid{display:flex;flex-wrap:wrap;padding:0 1.5vw 4vw}',
+  '#tv-search{width:18vw;margin:0 .6vw .5vw 0;padding:.45vw 1vw;font-size:1.15vw;color:#fff;background:#1b1b21;border:.2vw solid #444;border-radius:2vw}',
+  '#tv-bar{display:flex;align-items:center;padding:0;margin:.3vw 0 .6vw}',
+  '#tv-title{font-size:1.5vw;margin-right:1.2vw}',
+  '#tv-fav{display:none;margin-bottom:0}',
+  '.tv-grid{display:flex;flex-wrap:wrap;padding:0 1.5vw 4vw}',
   '.tv-card{width:25%;padding:.5vw;cursor:pointer}',
   '.tv-card>div{border:.3vw solid transparent;border-radius:.8vw;padding:.3vw;background:#18181d}',
   '.tv-thumb{position:relative;width:100%;padding-top:56.25%;background:#222;border-radius:.5vw;overflow:hidden}',
   '.tv-thumb img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover}',
-  '.tv-len{position:absolute;right:.4vw;bottom:.4vw;padding:.1vw .5vw;font-size:1.1vw;background:rgba(0,0,0,.8);border-radius:.3vw}',
+  '.tv-person{width:20%}',
+  '.tv-person .tv-thumb{padding-top:75%}',
+  '.tv-tag{position:absolute;right:.4vw;bottom:.4vw;padding:.1vw .5vw;font-size:1.1vw;background:rgba(0,0,0,.8);border-radius:.3vw}',
+  '.tv-quality{right:auto;left:.4vw}',
+  '.tv-star{position:absolute;left:.4vw;top:.2vw;font-size:2.2vw;color:#ffb300;text-shadow:0 0 .3vw #000}',
   '.tv-name{height:2.8vw;margin-top:.4vw;font-size:1.15vw;line-height:1.4vw;overflow:hidden}',
+  '.tv-person .tv-name{height:1.4vw;white-space:nowrap;text-align:center}',
   '.tv-chip:focus{border-color:#ffb300;background:#3a3a44}',
   '.tv-chip.on:focus{background:#d61b5e}',
   '#tv-search:focus{border-color:#ffb300}',
@@ -221,8 +401,13 @@ var UI_CSS = [
   '#tv-hud{position:absolute;left:4%;right:4%;bottom:6%;padding:1vw 1.5vw;font-size:1.5vw;text-align:center;background:rgba(0,0,0,.75);border-radius:.6vw}'
 ].join('\n');
 
-var state = { list: { order: 'latest', query: '', page: 1 }, pages: 1, loading: false, request: 0 };
 var ui = {};
+// Pila de pantallas: la de abajo es una pestaña; encima, la ficha de una actriz. Atrás quita una.
+var views = [];
+
+function view() {
+  return views[views.length - 1];
+}
 
 function el(tag, id, className, text) {
   var node = document.createElement(tag);
@@ -239,16 +424,6 @@ function chip(label, onClick) {
   return node;
 }
 
-function select(node, list, title) {
-  var on = document.querySelector('.tv-chip.on');
-  if (on) on.classList.remove('on');
-  if (node) {
-    node.classList.add('on');
-    ui.search.value = ui.searched = '';
-  }
-  show(list, title);
-}
-
 function buildUi() {
   document.documentElement.lang = 'es';
   var head = document.head || document.documentElement.insertBefore(el('head'), document.body);
@@ -259,123 +434,341 @@ function buildUi() {
   document.body.removeAttribute('style');
   document.body.textContent = '';
 
-  var header = el('div', 'tv-head');
+  ui.header = el('div', 'tv-head');
   var tabs = el('div', '', 'tv-row');
   var cats = el('div', '', 'tv-row');
-  var search = el('input', 'tv-search');
-  search.type = 'text';
-  search.placeholder = 'Buscar…';
-  search.setAttribute('autocomplete', 'off');
-  tabs.appendChild(search);
+  ui.search = el('input', 'tv-search');
+  ui.search.type = 'text';
+  ui.search.placeholder = 'Buscar vídeos…';
+  ui.search.setAttribute('autocomplete', 'off');
+  tabs.appendChild(ui.search);
   TABS.forEach(function (tab, i) {
-    var node = chip(tab.name, function () { select(node, { order: tab.order }, tab.name); });
-    if (i === 0) node.className += ' on';
+    var node = chip(tab.name, function () { openTab(node, tab); });
+    if (i === 0) ui.home = node;
     tabs.appendChild(node);
   });
   CATEGORIES.forEach(function (cat) {
-    var node = chip(cat[0], function () { select(node, { order: 'top-monthly', query: cat[1] }, cat[0] + ' · top del mes'); });
+    var node = chip(cat[0], function () {
+      openTab(node, { name: cat[0] + ' · top del mes', kind: 'videos', order: 'top-monthly', query: cat[1] });
+    });
     cats.appendChild(node);
   });
-  header.appendChild(tabs);
-  header.appendChild(cats);
-  ui.title = el('div', 'tv-title');
-  ui.grid = el('div', 'tv-grid');
-  ui.search = search;
-  document.body.appendChild(header);
-  document.body.appendChild(ui.title);
-  document.body.appendChild(ui.grid);
-}
-
-function show(list, title) {
-  state.list = { order: list.order, query: list.query || '', page: 1 };
-  state.pages = 1;
-  state.title = title;
-  ui.grid.textContent = '';
-  load();
-}
-
-function load() {
-  var request = ++state.request;
-  var page = state.list.page;
-  state.loading = true;
-  ui.title.textContent = state.title + ' · cargando…';
-  fetchVideos(state.list, function (error, videos, pages) {
-    if (request !== state.request) return; // llegó tarde: ya se pidió otra lista
-    state.loading = false;
-    if (error) {
-      state.list.page = Math.max(1, page - 1);
-      ui.searched = ''; // que OK sobre el buscador pueda reintentar
-      ui.title.textContent = state.title + ' · no se ha podido cargar (' + error + '). Pulsa otra vez para reintentar.';
-      return;
-    }
-    state.pages = pages;
-    ui.title.textContent = state.title + (videos.length || page > 1 ? '' : ' · sin resultados');
-    var focusFirst = page === 1 && (!document.activeElement || document.activeElement === document.body);
-    videos.forEach(function (video) { ui.grid.appendChild(card(video)); });
-    if (focusFirst && ui.grid.firstChild) focusNode(ui.grid.firstChild);
+  var cap = chip('', function () {
+    var i = 0;
+    while (i < CAPS.length - 1 && CAPS[i][0] !== store.cap()) i++;
+    store.setCap(CAPS[(i + 1) % CAPS.length][0]);
+    sessionCap = 0;
+    capLabel();
   });
+  function capLabel() {
+    CAPS.forEach(function (c) { if (c[0] === store.cap()) cap.textContent = 'Calidad: ' + c[1]; });
+  }
+  capLabel();
+  cats.appendChild(cap);
+  ui.header.appendChild(tabs);
+  ui.header.appendChild(cats);
+
+  var bar = el('div', 'tv-bar');
+  ui.title = el('div', 'tv-title');
+  ui.fav = chip('', function () { toggle(view().actress); });
+  ui.fav.id = 'tv-fav';
+  bar.appendChild(ui.title);
+  bar.appendChild(ui.fav);
+  ui.header.appendChild(bar);
+  document.body.appendChild(ui.header);
 }
 
-function card(video) {
-  var node = el('div', '', 'tv-card');
+function openTab(node, tab) {
+  var on = document.querySelector('.tv-chip.on');
+  if (on) on.classList.remove('on');
+  if (node) {
+    node.classList.add('on');
+    ui.search.value = ui.searched = '';
+  }
+  views.forEach(removeGrid);
+  views = [];
+  push({ kind: tab.kind, title: tab.name, list: { order: tab.order, query: tab.query || '' } });
+}
+
+function removeGrid(v) {
+  v.closed = true;
+  images(v, -1);
+  document.body.removeChild(v.grid);
+}
+
+function push(v) {
+  if (view()) {
+    // La tele (Chromium 63) deja el foco en lo que se oculta: hay que soltarlo.
+    if (document.activeElement) document.activeElement.blur();
+    view().scroll = window.pageYOffset;
+    view().grid.style.display = 'none';
+    images(view(), -1);
+  }
+  v.cols = v.kind === 'actresses' || v.kind === 'favorites' ? 5 : 4;
+  v.grid = el('div', '', 'tv-grid');
+  v.index = 0;
+  views.push(v);
+  document.body.appendChild(v.grid);
+  window.scrollTo(0, 0);
+  refreshBar();
+  reload(v, 1);
+}
+
+function pop() {
+  removeGrid(views.pop());
+  var v = view();
+  v.grid.style.display = '';
+  var index = v.index;
+  // Las favoritas pueden haber cambiado mientras se miraba la ficha.
+  if (v.kind === 'favorites') reload(v, 1);
+  else paintStars(v);
+  refreshBar();
+  var node = v.grid.children[Math.min(index, v.grid.children.length - 1)];
+  if (node) {
+    window.scrollTo(0, v.scroll);
+    focusNode(node);
+  } else focusNode(ui.home);
+}
+
+// Vacía la pantalla y la llena desde una página concreta.
+function reload(v, page) {
+  v.request = (v.request || 0) + 1;
+  images(v, -1);
+  v.grid.textContent = '';
+  v.first = v.last = page;
+  v.index = 0;
+  v.more = false;
+  v.loading = false;
+  v.error = '';
+  load(v, page);
+}
+
+function load(v, page) {
+  var request = ++v.request;
+  v.loading = true;
+  v.error = '';
+  refreshBar();
+  var done = function (error, items, more) {
+    if (v.closed || request !== v.request) return; // llegó tarde: ya se pidió otra cosa
+    v.loading = false;
+    if (error) {
+      v.error = error;
+      ui.searched = ''; // que OK sobre el buscador pueda reintentar
+      return refreshBar();
+    }
+    var focusFirst = !v.grid.firstChild && (!document.activeElement || document.activeElement === document.body);
+    var box = document.createDocumentFragment();
+    items.forEach(function (item) { box.appendChild(item.slug ? personCard(item, page) : videoCard(item, page)); });
+    v.grid.appendChild(box);
+    v.last = page;
+    v.more = more;
+    refreshBar();
+    // Con un vídeo abierto no se piden fotos: se reponen al cerrarlo.
+    if (view() !== v || player) return;
+    images(v, v.index);
+    if (focusFirst && v.grid.firstChild) focusNode(v.grid.firstChild);
+  };
+  if (v.kind === 'favorites') {
+    var favorites = store.favorites();
+    done(null, favorites, false);
+    if (!favorites.length && view() === v) focusNode(document.querySelector('.tv-chip.on'));
+  } else if (v.kind === 'actresses') fetchActresses(page, done);
+  else if (v.kind === 'actress') fetchActressVideos(v.actress.slug, page, done);
+  else fetchVideos(v.list, page, done);
+}
+
+function loadMore() {
+  var v = view();
+  if (v.loading) return;
+  if (v.error) return load(v, v.grid.firstChild ? v.last + 1 : v.first);
+  if (v.more) load(v, v.last + 1);
+}
+
+// CH▲▼ (o ⏪⏩): saltar a la página siguiente o anterior sin recorrerla entera.
+function jumpPage(delta) {
+  var v = view();
+  if (v.kind === 'favorites') return;
+  var node = v.grid.children[v.index];
+  var page = (node ? node.page : v.first) + delta;
+  if (page < 1 || (delta > 0 && page > v.last && !v.more)) return;
+  window.scrollTo(0, 0);
+  if (document.activeElement) document.activeElement.blur();
+  reload(v, page);
+}
+
+function refreshBar() {
+  var v = view();
+  var text = v.title;
+  if (v.loading) text += ' · cargando…';
+  else if (v.error) text += ' · no se ha podido cargar (' + v.error + '). Pulsa OK para reintentar.';
+  else if (v.kind === 'favorites') {
+    if (!v.grid.firstChild) text += ' · aún no hay ninguna: en una actriz, pulsa ⏯ o «Añadir a favoritas»';
+  } else if (!v.grid.firstChild) text += ' · sin resultados';
+  else {
+    var node = v.grid.children[v.index];
+    text += ' · página ' + (node ? node.page : v.first) + '  ·  CH▲▼ cambia de página';
+    if (v.kind === 'actresses') text += '  ·  ⏯ favorita';
+  }
+  ui.title.textContent = text;
+  if (v.kind === 'actress') {
+    ui.fav.style.display = 'block';
+    ui.fav.textContent = store.isFavorite(v.actress.slug) ? '★ En favoritas (quitar)' : '☆ Añadir a favoritas';
+  } else ui.fav.style.display = 'none';
+}
+
+function baseCard(className, src, page) {
+  var node = el('div', '', 'tv-card' + className);
   var inner = el('div');
   var thumb = el('div', '', 'tv-thumb');
   node.tabIndex = 0;
-  if (video.thumb) {
-    var image = el('img');
-    image.alt = '';
-    image.src = video.thumb;
-    thumb.appendChild(image);
+  node.page = page;
+  if (src) {
+    node.image = el('img');
+    node.image.alt = '';
+    node.src = src;
+    thumb.appendChild(node.image);
   }
-  thumb.appendChild(el('span', '', 'tv-len', video.length));
   inner.appendChild(thumb);
-  inner.appendChild(el('div', '', 'tv-name', video.title));
   node.appendChild(inner);
+  node.thumb = thumb;
+  return node;
+}
+
+function videoCard(video, page) {
+  var node = baseCard('', video.thumb, page);
+  if (video.length) node.thumb.appendChild(el('span', '', 'tv-tag', video.length));
+  if (video.quality) node.thumb.appendChild(el('span', '', 'tv-tag tv-quality', video.quality));
+  node.firstChild.appendChild(el('div', '', 'tv-name', video.title));
   node.onclick = function () {
-    openPlayer(video, function () { focusNode(node); });
+    var v = view();
+    // Sin fotos mientras se ve: la red y la memoria son para el vídeo.
+    images(v, -1);
+    openPlayer(video, function () {
+      images(v, v.index);
+      focusNode(node);
+    });
   };
   return node;
 }
 
-function loadMore() {
-  if (state.loading || state.list.page >= state.pages) return;
-  state.list.page++;
-  load();
+function personCard(actress, page) {
+  var node = baseCard(' tv-person', actress.photo, page);
+  node.actress = actress;
+  if (actress.videos) node.thumb.appendChild(el('span', '', 'tv-tag', actress.videos + ' vídeos'));
+  node.star = el('span', '', 'tv-star', store.isFavorite(actress.slug) ? '★' : '');
+  node.thumb.appendChild(node.star);
+  node.firstChild.appendChild(el('div', '', 'tv-name', actress.name));
+  node.onclick = function () {
+    push({ kind: 'actress', title: actress.name, actress: actress });
+  };
+  return node;
+}
+
+function paintStars(v) {
+  Array.prototype.forEach.call(v.grid.children, function (node) {
+    if (node.star) node.star.textContent = store.isFavorite(node.actress.slug) ? '★' : '';
+  });
+}
+
+function toggle(actress) {
+  if (!store.toggle(actress)) {
+    ui.title.textContent = 'La tele no ha dejado guardar la favorita.';
+    return;
+  }
+  paintStars(view());
+  refreshBar();
+}
+
+// Pone imagen a las tarjetas cercanas a «index» y se la quita al resto; -1 las quita todas.
+function images(v, index) {
+  var nodes = v.grid.children;
+  var row = Math.floor(index / v.cols);
+  for (var i = 0; i < nodes.length; i++) {
+    var node = nodes[i];
+    if (!node.image) continue;
+    var near = index >= 0 && Math.abs(Math.floor(i / v.cols) - row) <= IMAGE_ROWS;
+    if (near && !node.image.getAttribute('src')) node.image.src = node.src;
+    else if (!near && node.image.getAttribute('src')) node.image.removeAttribute('src');
+  }
+}
+
+function gridIndex(node) {
+  return node && node.parentNode === view().grid ?
+    Array.prototype.indexOf.call(node.parentNode.children, node) : -1;
 }
 
 function focusNode(node) {
+  if (!node) return;
+  var v = view();
+  var index = gridIndex(node);
+  if (index >= 0) v.index = index;
   node.focus();
   var r = node.getBoundingClientRect();
-  // La primera fila de la rejilla sube hasta arriba del todo para que se vean las pestañas.
-  if (node.parentNode === ui.grid && node.offsetTop < ui.grid.offsetTop + r.height) window.scrollTo(0, 0);
+  if (index < 0 || index < v.cols) window.scrollTo(0, 0);
   else if (r.top < 40 || r.bottom > window.innerHeight - 40) window.scrollBy(0, r.top + r.height / 2 - window.innerHeight / 2);
-  if (node.parentNode === ui.grid) {
-    var index = Array.prototype.indexOf.call(ui.grid.children, node);
-    if (index >= ui.grid.children.length - 8) loadMore();
-  }
+  if (index < 0) return;
+  refreshBar();
+  images(v, index);
+  if (index >= v.grid.children.length - v.cols * 2 && !v.error) loadMore();
+}
+
+function headerNodes() {
+  return Array.prototype.filter.call(ui.header.querySelectorAll('#tv-search, .tv-chip'), function (node) {
+    return node.offsetWidth > 0;
+  });
 }
 
 function moveFocus(dir) {
-  var all = Array.prototype.slice.call(document.querySelectorAll('#tv-search, .tv-chip, .tv-card'));
+  var v = view();
+  var cards = v.grid.children;
   var active = document.activeElement;
-  if (all.indexOf(active) === -1) {
-    var first = ui.grid.firstChild || all[1];
-    if (first) focusNode(first);
+  var i = gridIndex(active);
+  // En la rejilla se calcula por posición en la lista: no hay que medir cientos de tarjetas.
+  if (i >= 0) {
+    var col = i % v.cols;
+    if (dir === 'left' && col > 0) focusNode(cards[i - 1]);
+    if (dir === 'right' && col < v.cols - 1) focusNode(cards[i + 1]);
+    if (dir === 'down') {
+      var last = cards.length - 1;
+      if (i + v.cols <= last) focusNode(cards[i + v.cols]);
+      else if (Math.floor(i / v.cols) < Math.floor(last / v.cols)) focusNode(cards[last]);
+      else loadMore();
+    }
+    if (dir === 'up') {
+      if (i >= v.cols) focusNode(cards[i - v.cols]);
+      else {
+        window.scrollTo(0, 0);
+        nearest(active, headerNodes(), dir);
+      }
+    }
     return;
   }
-  var others = all.filter(function (node) { return node !== active; });
-  var index = pickNext(active.getBoundingClientRect(), others.map(function (node) {
+  var nodes = headerNodes();
+  if (nodes.indexOf(active) === -1) return focusNode(cards[0] || ui.home);
+  nearest(active, nodes.concat(Array.prototype.slice.call(cards, 0, v.cols)), dir);
+}
+
+function nearest(from, nodes, dir) {
+  var others = nodes.filter(function (node) { return node !== from; });
+  var index = pickNext(from.getBoundingClientRect(), others.map(function (node) {
     return node.getBoundingClientRect();
   }), dir);
   if (index >= 0) focusNode(others[index]);
-  else if (dir === 'down') loadMore();
 }
 
 function submitSearch() {
   var query = ui.search.value.trim();
   ui.search.blur();
   ui.searched = query;
-  if (query) select(null, { order: 'most-popular', query: query }, 'Resultados de «' + query + '»');
+  if (query) openTab(null, { name: 'Resultados de «' + query + '»', kind: 'videos', order: 'most-popular', query: query });
+}
+
+function goBack() {
+  if (views.length > 1) return pop();
+  // Primero vuelve arriba; una segunda vez sale a TizenBrew.
+  var v = view();
+  if (window.pageYOffset > 0 && v.grid.firstChild) focusNode(v.grid.firstChild);
+  else window.history.back();
 }
 
 function onKey(e) {
@@ -404,14 +797,24 @@ function onKey(e) {
     moveFocus(ARROWS[code]);
   } else if (code === KEY.ENTER) {
     e.preventDefault();
-    if (active && active.onclick) active.onclick();
-    // Si la lista falló, OK la vuelve a pedir.
-    if (!state.loading && !ui.grid.firstChild) load();
+    var v = view();
+    // Si una carga falló, OK la vuelve a pedir.
+    var onList = gridIndex(active) >= 0 || !active || active === document.body;
+    if (v.error && onList) loadMore();
+    else if (active && active.onclick) active.onclick();
+  } else if (code === KEY.PLAYPAUSE || code === KEY.PLAY) {
+    e.preventDefault();
+    var actress = active && active.actress || view().actress;
+    if (actress) toggle(actress);
+  } else if (code === KEY.CH_UP || code === KEY.FF) {
+    e.preventDefault();
+    jumpPage(1);
+  } else if (code === KEY.CH_DOWN || code === KEY.RW) {
+    e.preventDefault();
+    jumpPage(-1);
   } else if (code === KEY.BACK || code === KEY.ESC) {
     e.preventDefault();
-    // Primero vuelve arriba; una segunda vez sale a TizenBrew.
-    if (window.pageYOffset > 0 && ui.grid.firstChild) focusNode(ui.grid.firstChild);
-    else window.history.back();
+    goBack();
   }
 }
 
@@ -421,11 +824,13 @@ function start() {
   document.addEventListener('visibilitychange', function () {
     if (document.hidden && player) player.video.pause();
   });
-  show(TABS[0], TABS[0].name);
+  openTab(ui.home, TABS[0]);
 }
 
-// Reproductor propio: un <video> a pantalla completa, siempre empezando por la calidad más alta.
+// Reproductor propio: un <video> a pantalla completa, empezando por la calidad más alta.
 var player = null;
+// Si un vídeo tuvo que bajar por cortes, los siguientes empiezan ahí (hasta cerrar la app).
+var sessionCap = 0;
 
 function openPlayer(item, onClose) {
   var box = el('div', 'tv-player');
@@ -436,24 +841,34 @@ function openPlayer(item, onClose) {
   document.body.appendChild(box);
 
   var p = player = {
-    box: box, video: video, hud: hud, sources: [], index: 0, resume: 0, retriedAt: 0,
-    watch: newWatch(), hudTimer: null, timer: null, closed: false, item: item, onClose: onClose
+    box: box, video: video, hud: hud, sources: [], index: -1, resume: 0, retriedAt: 0,
+    watch: newWatch(), hudTimer: null, timer: null, seekTimer: null, target: null, waiting: false,
+    closed: false, item: item, onClose: onClose
   };
 
   video.addEventListener('error', function () { if (!p.closed && p.sources.length) failed('error'); });
   video.addEventListener('loadedmetadata', function () {
     if (p.resume) video.currentTime = p.resume;
   });
+  video.addEventListener('waiting', function () { p.waiting = true; });
   video.addEventListener('playing', function () {
+    p.waiting = false;
     showHud(qualityName(p.sources[p.index]) + '  ·  OK: pausa  ·  ◀▶ 10 s  ·  ▲▼ calidad  ·  Atrás: salir');
   }, false);
   video.addEventListener('ended', closePlayer);
   p.timer = setInterval(function () {
     if (!p.sources.length) return;
-    var slow = watchStep(p.watch, {
-      time: video.currentTime, paused: video.paused, seeking: video.seeking, width: video.videoWidth
+    var action = watchStep(p.watch, {
+      time: video.currentTime, paused: video.paused, seeking: video.seeking, width: video.videoWidth,
+      frames: video.webkitDecodedFrameCount, dropped: video.webkitDroppedFrameCount
     });
-    if (slow) lower('Va a trompicones');
+    if (action === 'reconnect') reconnect();
+    else if (action === 'lower') {
+      lower('Va a trompicones');
+      sessionCap = p.sources[p.index].height;
+    } else if (p.waiting && !video.paused) {
+      showHud('Cargando…  ' + qualityName(p.sources[p.index]) + '  ·  ' + bufferedAhead(video) + ' s en reserva', true);
+    } else if (p.hud.textContent.indexOf('Cargando…') === 0) p.hud.style.display = 'none';
   }, 1000);
 
   showHud('Cargando…', true);
@@ -465,13 +880,23 @@ function loadSources(p) {
     if (p.closed) return;
     if (error) return showHud('No se puede ver: ' + error + '  ·  Atrás: volver', true);
     p.sources = sources;
-    p.index = Math.min(p.index, sources.length - 1);
+    p.index = p.index < 0 ? startIndex(sources, Math.min(store.cap(), sessionCap || 9999)) :
+      Math.min(p.index, sources.length - 1);
     playCurrent(p);
   });
 }
 
-function playCurrent(p) {
-  p.watch = newWatch();
+function bufferedAhead(video) {
+  var b = video.buffered;
+  for (var i = 0; i < b.length; i++) {
+    if (video.currentTime >= b.start(i) - 1 && video.currentTime <= b.end(i)) return Math.round(b.end(i) - video.currentTime);
+  }
+  return 0;
+}
+
+function playCurrent(p, reconnected) {
+  p.watch = newWatch(reconnected);
+  p.waiting = true;
   p.video.src = p.sources[p.index].url;
   var promise = p.video.play();
   if (promise && promise.catch) promise.catch(function () {});
@@ -483,6 +908,14 @@ function setQuality(index) {
   p.index = index;
   playCurrent(p);
   showHud('Cambiando a ' + qualityName(p.sources[index]) + '…', true);
+}
+
+// Una descarga colgada: misma calidad y mismo minuto con una conexión nueva.
+function reconnect() {
+  var p = player;
+  if (p.video.currentTime > 0) p.resume = p.video.currentTime;
+  playCurrent(p, true);
+  showHud('Atascado: vuelvo a conectar…', true);
 }
 
 // Un error a mitad suele ser la dirección caducada: primero se pide otra; después se baja.
@@ -499,9 +932,13 @@ function failed() {
 
 function lower(reason) {
   var p = player;
-  p.watch = newWatch();
+  p.watch = newWatch(true);
   if (p.index >= p.sources.length - 1) {
-    return showHud(reason + ' y no queda otra calidad  ·  Atrás: volver', true);
+    // Si aun así avanza, se avisa una vez y el cartel se quita solo.
+    var playing = p.video.currentTime > 0 && !p.video.error;
+    if (playing && p.warned) return;
+    p.warned = true;
+    return showHud(reason + ' y no queda otra calidad  ·  Atrás: volver', !playing);
   }
   setQuality(p.index + 1);
   showHud(reason + ': bajo a ' + qualityName(p.sources[p.index]), true);
@@ -521,10 +958,21 @@ function showStatus() {
     '   ·   ' + qualityName(player.sources[player.index]), v.paused);
 }
 
+// Varias pulsaciones seguidas se suman y se pide un solo salto: cada salto es otra descarga.
 function seek(delta) {
-  var v = player.video;
+  var p = player;
+  var v = p.video;
   if (!isFinite(v.duration)) return;
-  v.currentTime = Math.max(0, Math.min(v.duration - 1, v.currentTime + delta));
+  var from = p.target === null ? v.currentTime : p.target;
+  p.target = Math.max(0, Math.min(v.duration - 1, from + delta));
+  showHud((delta > 0 ? '▶▶  ' : '◀◀  ') + formatTime(p.target) + ' / ' + formatTime(v.duration), true);
+  clearTimeout(p.seekTimer);
+  p.seekTimer = setTimeout(function () {
+    v.currentTime = p.target;
+    p.target = null;
+    p.watch.stuck = 0;
+    showStatus();
+  }, 600);
 }
 
 function closePlayer() {
@@ -534,6 +982,7 @@ function closePlayer() {
   player = null;
   clearInterval(p.timer);
   clearTimeout(p.hudTimer);
+  clearTimeout(p.seekTimer);
   // Soltar la fuente libera el descodificador de la tele y corta la descarga.
   p.video.removeAttribute('src');
   p.video.load();
@@ -550,12 +999,14 @@ function onPlayerKey(code) {
     else v.pause();
   } else if (code === KEY.PLAY) v.play();
   else if (code === KEY.PAUSE) v.pause();
-  else if (code === KEY.LEFT) seek(-10);
-  else if (code === KEY.RIGHT) seek(10);
-  else if (code === KEY.RW) seek(-60);
-  else if (code === KEY.FF) seek(60);
-  else if (code === KEY.UP && player.index > 0) return setQuality(player.index - 1);
-  else if (code === KEY.DOWN && player.index < player.sources.length - 1) return setQuality(player.index + 1);
+  else if (code === KEY.LEFT) return seek(-10);
+  else if (code === KEY.RIGHT) return seek(10);
+  else if (code === KEY.RW || code === KEY.CH_DOWN) return seek(-60);
+  else if (code === KEY.FF || code === KEY.CH_UP) return seek(60);
+  else if (code === KEY.UP && player.index > 0) {
+    sessionCap = 0;
+    return setQuality(player.index - 1);
+  } else if (code === KEY.DOWN && player.index < player.sources.length - 1) return setQuality(player.index + 1);
   showStatus();
 }
 
